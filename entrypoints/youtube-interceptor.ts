@@ -1,14 +1,57 @@
 /**
  * MAIN World Interceptor Script
- * 
- * This script is injected into YouTube's page context (MAIN world) to
- * monkey-patch `window.fetch`. It intercepts YouTube's API responses,
- * sends the raw JSON to the content script for filtering, and passes
- * the filtered result back to YouTube's frontend.
- * 
- * NOTE: This runs in the page's execution context, NOT in the extension's
- * isolated world. It has no access to chrome.* APIs.
+ *
+ * Injected into YouTube's page context (MAIN world). Intercepts YouTube's
+ * recommendation/feed API responses (fetch + XHR fallback), recursively
+ * discovers and normalizes video candidates, filters them via the shared
+ * FeedForge pipeline, and maintains a DOM MutationObserver safety net for
+ * SSR/initial-load (`ytInitialData`) or re-hydrated elements.
  */
+
+import {
+  CONTENT_TO_MAIN_EVENT,
+  MAIN_TO_CONTENT_EVENT,
+} from '@/utils/messaging';
+import type {
+  FeedForgeSettings,
+  SnoozeEntry,
+  VideoCandidate,
+} from '@/utils/types';
+import { extractVideoIdFromUrl } from '@/utils/candidate';
+import {
+  calculateViewVelocity,
+  parsePublishedAgo,
+  parseViewCountNullable,
+} from '@/utils/parsers';
+import { compileActiveSnoozes } from '@/utils/filters/snooze-filter';
+import { createChannelCapState } from '@/utils/filters/channel-cap-filter';
+import {
+  evaluateCandidate,
+  filterApiResponse,
+  indexCandidatesFromResponse,
+  type ResponseFilterReport,
+} from '@/utils/pipeline';
+
+interface PipelineConfigPayload {
+  settings: Partial<FeedForgeSettings>;
+  snoozes: SnoozeEntry[];
+}
+
+interface FeedForgeDebugApi {
+  setDebug: (enabled: boolean) => void;
+  getState: () => Record<string, unknown>;
+  getLastReport: () => Record<string, unknown> | null;
+  resetState: () => void;
+  refilterDom: () => void;
+}
+
+declare global {
+  interface Window {
+    ytInitialData?: unknown;
+    __feedforgeDebug?: boolean;
+    __feedforge?: FeedForgeDebugApi;
+  }
+}
 
 export default defineUnlistedScript(() => {
   const YOUTUBE_API_PATTERNS = [
@@ -16,17 +59,55 @@ export default defineUnlistedScript(() => {
     '/youtubei/v1/next',
     '/youtubei/v1/search',
     '/youtubei/v1/reel/reel_watch_sequence',
+    '/youtubei/v1/reel/reel_item_watch',
   ];
+
+  const CARD_SELECTOR = [
+    'ytd-rich-item-renderer',
+    'ytd-video-renderer',
+    'ytd-compact-video-renderer',
+    'ytd-grid-video-renderer',
+    'ytd-playlist-video-renderer',
+    'ytd-reel-item-renderer',
+    'ytm-shorts-lockup-view-model',
+    'ytm-shorts-lockup-view-model-v2',
+    'yt-lockup-view-model',
+  ].join(', ');
+
+  const OUTER_CARD_SELECTOR = [
+    'ytd-rich-item-renderer',
+    'ytd-video-renderer',
+    'ytd-compact-video-renderer',
+    'ytd-grid-video-renderer',
+    'ytd-playlist-video-renderer',
+    'ytd-reel-item-renderer',
+  ].join(', ');
+
+  const CARD_TAG_NAMES = new Set([
+    'YTD-RICH-ITEM-RENDERER',
+    'YTD-VIDEO-RENDERER',
+    'YTD-COMPACT-VIDEO-RENDERER',
+    'YTD-GRID-VIDEO-RENDERER',
+    'YTD-PLAYLIST-VIDEO-RENDERER',
+    'YTD-REEL-ITEM-RENDERER',
+    'YTM-SHORTS-LOCKUP-VIEW-MODEL',
+    'YTM-SHORTS-LOCKUP-VIEW-MODEL-V2',
+    'YT-LOCKUP-VIEW-MODEL',
+  ]);
 
   // ─── State ──────────────────────────────────────────────────────────────────
 
-  /** Pipeline config received from the content script */
-  let pipelineConfig: {
-    settings: Record<string, unknown>;
-    snoozes: Array<Record<string, unknown>>;
-  } | null = null;
+  let pipelineConfig: PipelineConfigPayload | null = null;
+  let lastConfigJson = '';
+  let configVersion = 0;
 
-  /** Schema health tracking */
+  const channelCapState = createChannelCapState();
+  const apiAcceptedVideoIds = new Set<string>();
+  const apiRejectedVideoIds = new Set<string>();
+  const knownCandidatesByVideoId = new Map<string, VideoCandidate>();
+  let initialDataIndexedForUrl = '';
+  let lastReport: ResponseFilterReport | null = null;
+
   const schemaTracker = {
     totalChecked: 0,
     consecutiveFailures: 0,
@@ -34,1046 +115,725 @@ export default defineUnlistedScript(() => {
     lastIssues: [] as string[],
   };
 
-  /** Persistent channel cap state — survives across continuation responses */
-  const feedState = {
-    channelCounts: new Map<string, number>(),
-    currentUrl: '',
-  };
+  let feedUrl = getNormalizedUrl();
+  let domObserverStarted = false;
+  let domRefilterScheduled = false;
 
-  /** Reset feed state on YouTube SPA navigation */
-  window.addEventListener('yt-navigate-start', () => {
-    feedState.channelCounts.clear();
-    feedState.currentUrl = location.href;
-  });
+  // ─── Helpers ────────────────────────────────────────────────────────────────
 
-  /** Dispatch schema health to content script */
-  function dispatchHealthEvent() {
-    const status = schemaTracker.consecutiveFailures === 0
-      ? 'healthy'
-      : schemaTracker.consecutiveFailures < 4
-        ? 'degraded'
-        : 'broken';
+  function getNormalizedUrl(): string {
+    return `${location.pathname}${location.search}`;
+  }
 
-    // Only dispatch when status changes or every 10 checks as heartbeat
+  function isTargetApiUrl(url: string): boolean {
+    if (!url) return false;
+    return YOUTUBE_API_PATTERNS.some((pattern) => url.includes(pattern));
+  }
+
+  function extractEndpoint(url: string): string {
+    return url.split('/youtubei/v1/')[1]?.split('?')[0] ?? url;
+  }
+
+  function isDebugEnabled(): boolean {
+    if (pipelineConfig?.settings?.debugLogging) return true;
+    if (window.__feedforgeDebug === true) return true;
+    try {
+      return localStorage.getItem('feedforge:debug') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function debugLog(...args: unknown[]): void {
+    if (isDebugEnabled()) {
+      console.log('[FeedForge:debug]', ...args);
+    }
+  }
+
+  function resetFeedState(reason: string): void {
+    channelCapState.reset();
+    apiAcceptedVideoIds.clear();
+    apiRejectedVideoIds.clear();
+    knownCandidatesByVideoId.clear();
+    initialDataIndexedForUrl = '';
+    feedUrl = getNormalizedUrl();
+    configVersion++;
+    debugLog(`Feed state reset (${reason}) -> ${feedUrl}`);
+  }
+
+  function ensureFeedUrlCurrent(): void {
+    const current = getNormalizedUrl();
+    if (current !== feedUrl) {
+      resetFeedState('url-changed');
+    }
+  }
+
+  function indexInitialDataIfAvailable(): void {
+    const current = getNormalizedUrl();
+    if (initialDataIndexedForUrl === current) return;
+    if (!window.ytInitialData || typeof window.ytInitialData !== 'object') return;
+
+    try {
+      const indexed = indexCandidatesFromResponse(window.ytInitialData);
+      for (const [videoId, candidate] of indexed) {
+        if (!knownCandidatesByVideoId.has(videoId)) {
+          knownCandidatesByVideoId.set(videoId, candidate);
+        }
+      }
+      initialDataIndexedForUrl = current;
+      debugLog(`Indexed ${indexed.size} candidate(s) from ytInitialData`);
+    } catch (err) {
+      debugLog('Failed to index ytInitialData:', err);
+    }
+  }
+
+  function dispatchToContent(type: string, payload: unknown): void {
+    window.dispatchEvent(
+      new CustomEvent(MAIN_TO_CONTENT_EVENT, {
+        detail: JSON.stringify({ type, payload }),
+      })
+    );
+  }
+
+  function dispatchHealthEvent(): void {
+    const status: 'healthy' | 'degraded' | 'broken' =
+      schemaTracker.consecutiveFailures === 0
+        ? 'healthy'
+        : schemaTracker.consecutiveFailures < 4
+          ? 'degraded'
+          : 'broken';
+
     if (status !== schemaTracker.lastStatus || schemaTracker.totalChecked % 10 === 0) {
       schemaTracker.lastStatus = status;
-      window.dispatchEvent(
-        new CustomEvent('feedforge-main-to-content', {
-          detail: JSON.stringify({
-            type: 'SCHEMA_HEALTH',
-            payload: {
-              status,
-              issues: schemaTracker.lastIssues,
-              totalChecked: schemaTracker.totalChecked,
-              consecutiveFailures: schemaTracker.consecutiveFailures,
-            },
-          }),
-        })
-      );
-    }
-  }
-
-  // ─── Listen for config updates from content script ──────────────────────────
-
-  window.addEventListener('feedforge-content-to-main', ((event: CustomEvent) => {
-    // Detail is JSON-stringified to cross the MAIN/ISOLATED world boundary
-    let data: Record<string, unknown> | null = null;
-    try {
-      data = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
-    } catch { /* ignore parse errors */ }
-    if (data?.type === 'PIPELINE_CONFIG') {
-      pipelineConfig = data.payload as typeof pipelineConfig;
-      const snoozeCount = pipelineConfig?.snoozes?.length ?? 0;
-      console.log(`[FeedForge] Pipeline config updated — ${snoozeCount} snooze(s)`, 
-        snoozeCount > 0 ? pipelineConfig?.snoozes : '(none)');
-
-      // Apply DOM-level filter for already-rendered videos
-      // (initial page load uses inline data, not fetch)
-      requestAnimationFrame(() => filterRenderedVideos());
-    }
-  }) as EventListener);
-
-  // ─── Fetch Monkey-Patch ─────────────────────────────────────────────────────
-
-  const originalFetch = window.fetch;
-
-  window.fetch = async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const url = typeof input === 'string'
-      ? input
-      : input instanceof URL
-        ? input.href
-        : input instanceof Request
-          ? input.url
-          : '';
-
-    // Check if this is a YouTube API request we care about
-    const isTargetRequest = YOUTUBE_API_PATTERNS.some((pattern) => url.includes(pattern));
-
-    if (!isTargetRequest) {
-      return originalFetch.call(this, input, init);
-    }
-
-    try {
-      // Call the original fetch
-      const response = await originalFetch.call(this, input, init);
-
-      // Clone the response so we can read the body without consuming it
-      const clone = response.clone();
-      const responseBody = await clone.json();
-
-      // Process the response through our pipeline
-      const filteredBody = processResponse(url, responseBody);
-
-      // Create a new response with the filtered body
-      return new Response(JSON.stringify(filteredBody), {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
+      dispatchToContent('SCHEMA_HEALTH', {
+        status,
+        issues: schemaTracker.lastIssues,
+        totalChecked: schemaTracker.totalChecked,
+        consecutiveFailures: schemaTracker.consecutiveFailures,
       });
-    } catch (error) {
-      console.error('[FeedForge] Error intercepting response:', error);
-      // On error, fall back to original
-      return originalFetch.call(this, input, init);
-    }
-  };
-
-  // ─── Recursive Video Discovery ──────────────────────────────────────────────
-  //
-  // Instead of hardcoding paths like twoColumnBrowseResultsRenderer → tabs → ...
-  // we recursively walk the response tree and find arrays containing video
-  // renderer objects. This makes filtering resilient to YouTube restructuring
-  // the response JSON.
-
-  /** Known renderer keys that contain filterable video content */
-  const VIDEO_RENDERER_KEYS = new Set([
-    'videoRenderer',
-    'compactVideoRenderer',
-    'gridVideoRenderer',
-    'playlistVideoRenderer',
-    'reelItemRenderer',
-  ]);
-
-  interface DiscoveredArray {
-    array: Array<Record<string, unknown>>;
-    path: string;
-    rendererKey: string;
-  }
-
-  /**
-   * Recursively find all arrays in the response that contain video renderer
-   * objects. Returns references to the parent arrays so we can filter in-place.
-   */
-  function discoverVideoArrays(
-    obj: unknown,
-    path: string,
-    results: DiscoveredArray[],
-    visited: WeakSet<object>,
-    depth: number
-  ): void {
-    if (depth > 20 || obj === null || obj === undefined) return;
-    if (typeof obj !== 'object') return;
-    if (visited.has(obj as object)) return;
-    visited.add(obj as object);
-
-    if (Array.isArray(obj)) {
-      // Check if any element in this array has a video renderer key
-      for (const item of obj) {
-        if (item && typeof item === 'object' && !Array.isArray(item)) {
-          for (const key of VIDEO_RENDERER_KEYS) {
-            if (key in (item as Record<string, unknown>)) {
-              results.push({ array: obj as Array<Record<string, unknown>>, path, rendererKey: key });
-              return; // Don't recurse into this array further — we'll filter it
-            }
-          }
-          // Also check richItemRenderer -> content -> videoRenderer pattern
-          const richItem = (item as Record<string, unknown>).richItemRenderer as Record<string, unknown> | undefined;
-          if (richItem?.content) {
-            const content = richItem.content as Record<string, unknown>;
-            for (const key of VIDEO_RENDERER_KEYS) {
-              if (key in content) {
-                results.push({ array: obj as Array<Record<string, unknown>>, path, rendererKey: `richItem.${key}` });
-                return;
-              }
-            }
-          }
-        }
-      }
-      // Recurse into array elements
-      for (let i = 0; i < obj.length; i++) {
-        discoverVideoArrays(obj[i], `${path}[${i}]`, results, visited, depth + 1);
-      }
-    } else {
-      // Recurse into object properties
-      for (const key of Object.keys(obj as Record<string, unknown>)) {
-        discoverVideoArrays(
-          (obj as Record<string, unknown>)[key],
-          `${path}.${key}`,
-          results,
-          visited,
-          depth + 1
-        );
-      }
     }
   }
 
-  /**
-   * Extract the video renderer object from an array item, regardless of wrapper.
-   */
-  function extractVideoRenderer(item: Record<string, unknown>, rendererKey: string): Record<string, unknown> | null {
-    if (rendererKey.startsWith('richItem.')) {
-      const actualKey = rendererKey.slice('richItem.'.length);
-      const richItem = item.richItemRenderer as Record<string, unknown> | undefined;
-      const content = richItem?.content as Record<string, unknown> | undefined;
-      return (content?.[actualKey] as Record<string, unknown>) ?? null;
-    }
-    return (item[rendererKey] as Record<string, unknown>) ?? null;
-  }
+  function updateSchemaHealth(report: ResponseFilterReport, rawBody: unknown): void {
+    // Only validate feed endpoints that typically return video lists
+    const isFeedEndpoint =
+      report.endpoint.startsWith('browse') ||
+      report.endpoint.startsWith('next') ||
+      report.endpoint.startsWith('search');
+    if (!isFeedEndpoint) return;
 
-  // ─── Response Processing ────────────────────────────────────────────────────
+    const hasContents =
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      ('contents' in (rawBody as Record<string, unknown>) ||
+        'onResponseReceivedActions' in (rawBody as Record<string, unknown>) ||
+        'onResponseReceivedEndpoints' in (rawBody as Record<string, unknown>));
 
-  function processResponse(url: string, body: Record<string, unknown>): Record<string, unknown> {
-    if (!pipelineConfig) {
-      // No config yet, pass through unfiltered
-      return body;
-    }
+    if (!hasContents) return;
 
-    const settings = pipelineConfig.settings as {
-      enabled?: boolean;
-      channelCapEnabled?: boolean;
-      maxVideosPerChannel?: number;
-      velocityEnabled?: boolean;
-      velocityMode?: string;
-      viralThreshold?: number;
-      gemMinVelocity?: number;
-      gemMaxTotalViews?: number;
-    };
-
-    if (!settings?.enabled) {
-      return body;
-    }
-
-    const snoozes = pipelineConfig.snoozes as Array<{
-      id: string;
-      type: 'video' | 'channel' | 'keyword';
-      expiresAt: number;
-    }>;
-
-    let totalSnoozed = 0;
-    let totalCapped = 0;
-    let totalVelocity = 0;
-
-    // Process the various response structures
-    const processed = structuredClone(body);
-
-    // ── Browse results (home page) ──────────────────────────────────────────
-    const tabs = (processed as Record<string, unknown>)?.contents
-      ? ((processed as Record<string, unknown>).contents as Record<string, unknown>)
-          ?.twoColumnBrowseResultsRenderer
-        ? (
-            ((processed as Record<string, unknown>).contents as Record<string, unknown>)
-              .twoColumnBrowseResultsRenderer as Record<string, unknown>
-          )?.tabs as Array<Record<string, unknown>> | undefined
-        : undefined
-      : undefined;
-
-    if (tabs) {
-      for (const tab of tabs) {
-        const tabRenderer = tab?.tabRenderer as Record<string, unknown> | undefined;
-        const richGrid = tabRenderer?.content
-          ? (tabRenderer.content as Record<string, unknown>)?.richGridRenderer as
-              | Record<string, unknown>
-              | undefined
-          : undefined;
-        if (richGrid?.contents) {
-          const result = filterRichGridItems(
-            richGrid.contents as Array<Record<string, unknown>>,
-            settings,
-            snoozes
-          );
-          richGrid.contents = result.items;
-          totalSnoozed += result.snoozed;
-          totalCapped += result.capped;
-          totalVelocity += result.velocity;
-        }
-      }
-    }
-
-    // ── Continuation items (infinite scroll) ────────────────────────────────
-    const actions = (
-      (processed as Record<string, unknown>).onResponseReceivedActions ??
-      (processed as Record<string, unknown>).onResponseReceivedEndpoints
-    ) as Array<Record<string, unknown>> | undefined;
-
-    if (actions) {
-      for (const action of actions) {
-        const continuationItems = (
-          action?.appendContinuationItemsAction ??
-          action?.reloadContinuationItemsCommand
-        ) as Record<string, unknown> | undefined;
-
-        if (continuationItems?.continuationItems) {
-          const result = filterRichGridItems(
-            continuationItems.continuationItems as Array<Record<string, unknown>>,
-            settings,
-            snoozes
-          );
-          continuationItems.continuationItems = result.items;
-          totalSnoozed += result.snoozed;
-          totalCapped += result.capped;
-          totalVelocity += result.velocity;
-        }
-      }
-    }
-
-    // ── Watch next sidebar ──────────────────────────────────────────────────
-    const watchNext = (processed as Record<string, unknown>)?.contents
-      ? ((processed as Record<string, unknown>).contents as Record<string, unknown>)
-          ?.twoColumnWatchNextResults
-        ? (
-            ((processed as Record<string, unknown>).contents as Record<string, unknown>)
-              .twoColumnWatchNextResults as Record<string, unknown>
-          )?.secondaryResults
-          ? (
-              (
-                ((processed as Record<string, unknown>).contents as Record<string, unknown>)
-                  .twoColumnWatchNextResults as Record<string, unknown>
-              ).secondaryResults as Record<string, unknown>
-            )?.secondaryResults as Record<string, unknown> | undefined
-          : undefined
-        : undefined
-      : undefined;
-
-    if (watchNext?.results) {
-      const result = filterCompactVideoItems(
-        watchNext.results as Array<Record<string, unknown>>,
-        settings,
-        snoozes
-      );
-      watchNext.results = result.items;
-      totalSnoozed += result.snoozed;
-      totalCapped += result.capped;
-      totalVelocity += result.velocity;
-    }
-
-    // ── Recursive discovery pass (catches anything the hardcoded paths miss) ──
-    const discoveredArrays: DiscoveredArray[] = [];
-    discoverVideoArrays(processed, 'root', discoveredArrays, new WeakSet(), 0);
-
-    let recursiveSnoozed = 0;
-    let recursiveCapped = 0;
-    let recursiveVelocity = 0;
-
-    for (const discovered of discoveredArrays) {
-      const result = filterDiscoveredArray(discovered, settings, snoozes);
-      recursiveSnoozed += result.snoozed;
-      recursiveCapped += result.capped;
-      recursiveVelocity += result.velocity;
-    }
-
-    totalSnoozed += recursiveSnoozed;
-    totalCapped += recursiveCapped;
-    totalVelocity += recursiveVelocity;
-
-    const totalFiltered = totalSnoozed + totalCapped + totalVelocity;
-
-    // ── Debug logging ─────────────────────────────────────────────────────
-    const endpoint = url.split('/youtubei/v1/')[1]?.split('?')[0] ?? url;
-    console.log(
-      `[FeedForge] ${endpoint}: discovered ${discoveredArrays.length} video array(s) ` +
-      `[${discoveredArrays.map(d => `${d.rendererKey}@${d.path}`).join(', ')}], ` +
-      `filtered ${totalFiltered} (snoozed:${totalSnoozed} capped:${totalCapped} velocity:${totalVelocity})`
-    );
-
-    if (totalFiltered > 0) {
-      // Notify content script of stats with per-filter breakdown
-      // Detail is JSON-stringified to cross the MAIN/ISOLATED world boundary
-      window.dispatchEvent(
-        new CustomEvent('feedforge-main-to-content', {
-          detail: JSON.stringify({
-            type: 'FILTER_STATS',
-            payload: {
-              snoozed: totalSnoozed,
-              capped: totalCapped,
-              velocity: totalVelocity,
-            },
-          }),
-        })
-      );
-    }
-
-    // ── Schema validation ────────────────────────────────────────────────
-    validateSchema(url, body, processed);
-
-    return processed;
-  }
-
-  // ─── Recursive Filter (for discovered arrays) ──────────────────────────────
-
-  function filterDiscoveredArray(
-    discovered: DiscoveredArray,
-    settings: Record<string, unknown>,
-    snoozes: Array<{ id: string; type: string; expiresAt: number }>
-  ): { snoozed: number; capped: number; velocity: number } {
-    const now = Date.now();
-    const activeSnoozes = snoozes.filter((s) => s.expiresAt > now);
-    const maxPerChannel = (settings.maxVideosPerChannel as number) ?? 2;
-    let snoozed = 0;
-    let capped = 0;
-    let velocity = 0;
-
-    // Filter in-place by splicing rejected items (iterate backwards)
-    for (let i = discovered.array.length - 1; i >= 0; i--) {
-      const item = discovered.array[i];
-      const video = extractVideoRenderer(item, discovered.rendererKey);
-      if (!video) continue; // Not a video item (continuation token, section header, etc.)
-
-      let shouldRemove = false;
-      let reason = '';
-
-      // ── Snooze check ──
-      if (!shouldRemove && activeSnoozes.length > 0) {
-        const videoId = video.videoId as string | undefined;
-        const channelId = getChannelId(video);
-        const channelName = getChannelName(video).toLowerCase();
-        const title = getTitle(video).toLowerCase();
-
-        for (const snooze of activeSnoozes) {
-          const keyword = snooze.id.toLowerCase();
-          if (
-            (snooze.type === 'video' && snooze.id === videoId) ||
-            (snooze.type === 'channel' && snooze.id === channelId) ||
-            (snooze.type === 'keyword' && (title.includes(keyword) || channelName.includes(keyword)))
-          ) {
-            shouldRemove = true;
-            reason = `snooze:${snooze.type}:${snooze.id}`;
-            snoozed++;
-            break;
-          }
-        }
-      }
-
-      // ── Channel cap check ──
-      if (!shouldRemove && settings.channelCapEnabled) {
-        const channelKey = getChannelId(video) || getChannelName(video);
-        if (channelKey) {
-          const count = feedState.channelCounts.get(channelKey) ?? 0;
-          if (count >= maxPerChannel) {
-            shouldRemove = true;
-            reason = `cap:${channelKey}`;
-            capped++;
-          } else {
-            feedState.channelCounts.set(channelKey, count + 1);
-          }
-        }
-      }
-
-      // ── Velocity check ──
-      if (!shouldRemove && settings.velocityEnabled && settings.velocityMode !== 'off') {
-        const viewCount = parseViews(getViewCountText(video));
-        const hoursAgo = parseAge(
-          (video.publishedTimeText as Record<string, unknown>)?.simpleText as string | undefined
-        );
-
-        if (hoursAgo !== null) {
-          const velo = hoursAgo > 0 ? viewCount / hoursAgo : 0;
-
-          if (settings.velocityMode === 'hide-viral') {
-            if (velo > ((settings.viralThreshold as number) ?? 50000)) {
-              shouldRemove = true;
-              reason = `viral:${Math.round(velo)}v/h`;
-              velocity++;
-            }
-          } else if (settings.velocityMode === 'gems-only') {
-            const meetsVelocity = velo >= ((settings.gemMinVelocity as number) ?? 100);
-            const isHidden = viewCount <= ((settings.gemMaxTotalViews as number) ?? 100000);
-            if (!(meetsVelocity && isHidden)) {
-              shouldRemove = true;
-              reason = `gems:${Math.round(velo)}v/h,${viewCount}v`;
-              velocity++;
-            }
-          }
-        }
-      }
-
-      if (shouldRemove) {
-        discovered.array.splice(i, 1);
-      }
-    }
-
-    return { snoozed, capped, velocity };
-  }
-
-  // ─── Schema Validation ─────────────────────────────────────────────────────
-
-  /**
-   * Validate that YouTube's response JSON still has the structure we expect.
-   * Only flags when we find a known container (e.g. twoColumnBrowseResultsRenderer)
-   * but the inner video renderers are missing or have changed fields.
-   */
-  function validateSchema(
-    url: string,
-    originalBody: Record<string, unknown>,
-    _processed: Record<string, unknown>
-  ): void {
     const issues: string[] = [];
-    let wasRelevantResponse = false;
-    let foundVideos = false;
-
-    // ── Check browse/home page structure ──────────────────────────────────
-    const twoCol = (originalBody as Record<string, unknown>)?.contents
-      ? ((originalBody as Record<string, unknown>).contents as Record<string, unknown>)
-          ?.twoColumnBrowseResultsRenderer as Record<string, unknown> | undefined
-      : undefined;
-
-    if (twoCol) {
-      wasRelevantResponse = true;
-      const tabs = twoCol.tabs as Array<Record<string, unknown>> | undefined;
-      if (!Array.isArray(tabs)) {
-        issues.push('browse: tabs array missing');
-      } else {
-        for (const tab of tabs) {
-          const grid = (tab?.tabRenderer as Record<string, unknown>)?.content
-            ? ((tab.tabRenderer as Record<string, unknown>).content as Record<string, unknown>)
-                ?.richGridRenderer as Record<string, unknown> | undefined
-            : undefined;
-          if (grid) {
-            const contents = grid.contents as Array<Record<string, unknown>> | undefined;
-            if (!Array.isArray(contents)) {
-              issues.push('browse: richGridRenderer.contents missing');
-            } else {
-              // Check first few items for video renderers
-              for (const item of contents.slice(0, 10)) {
-                const vr = (item?.richItemRenderer as Record<string, unknown>)?.content
-                  ? ((item.richItemRenderer as Record<string, unknown>).content as Record<string, unknown>)
-                      ?.videoRenderer as Record<string, unknown> | undefined
-                  : undefined;
-                if (vr) {
-                  foundVideos = true;
-                  if (!vr.videoId) issues.push('video: missing videoId');
-                  if (!vr.title) issues.push('video: missing title');
-                  if (!vr.longBylineText && !vr.shortBylineText) issues.push('video: missing byline (channel)');
-                  break;
-                }
-              }
-              if (!foundVideos && contents.length > 3) {
-                issues.push('browse: no videoRenderer found in grid items');
-              }
-            }
-          }
-        }
+    if (report.discoveredCount === 0 && report.unknownRenderers.length > 0) {
+      issues.push(
+        `Unrecognized video renderer(s): ${report.unknownRenderers.map((u) => u.key).join(', ')}`
+      );
+    } else if (report.discoveredCount > 0) {
+      if (report.missingVideoId === report.discoveredCount) {
+        issues.push('All discovered video candidates are missing videoId');
+      }
+      if (report.missingTitle === report.discoveredCount) {
+        issues.push('All discovered video candidates are missing title');
       }
     }
 
-    // ── Check continuation items ──────────────────────────────────────────
-    const actions = (
-      originalBody.onResponseReceivedActions ?? originalBody.onResponseReceivedEndpoints
-    ) as Array<Record<string, unknown>> | undefined;
-
-    if (Array.isArray(actions)) {
-      for (const action of actions) {
-        const ciSource = action?.appendContinuationItemsAction ?? action?.reloadContinuationItemsCommand;
-        const ci = ciSource as Record<string, unknown> | undefined;
-        if (ci) {
-          wasRelevantResponse = true;
-          const items = ci.continuationItems as Array<Record<string, unknown>> | undefined;
-          if (!Array.isArray(items)) {
-            issues.push('continuation: items array missing');
-          } else {
-            for (const item of items.slice(0, 10)) {
-              const vr = (item?.richItemRenderer as Record<string, unknown>)?.content
-                ? ((item.richItemRenderer as Record<string, unknown>).content as Record<string, unknown>)
-                    ?.videoRenderer as Record<string, unknown> | undefined
-                : undefined;
-              if (vr) {
-                foundVideos = true;
-                if (!vr.videoId) issues.push('video: missing videoId');
-                break;
-              }
-            }
-          }
-        }
-      }
+    // Don't mark empty/non-video browse pages (e.g., History settings or empty tabs) as broken
+    if (report.discoveredCount === 0 && report.unknownRenderers.length === 0) {
+      return;
     }
-
-    // ── Check watch next sidebar ──────────────────────────────────────────
-    const watchNextContainer = (originalBody as Record<string, unknown>)?.contents
-      ? ((originalBody as Record<string, unknown>).contents as Record<string, unknown>)
-          ?.twoColumnWatchNextResults as Record<string, unknown> | undefined
-      : undefined;
-
-    if (watchNextContainer) {
-      wasRelevantResponse = true;
-      const secondary = (watchNextContainer.secondaryResults as Record<string, unknown>)
-        ?.secondaryResults as Record<string, unknown> | undefined;
-      if (secondary) {
-        const results = secondary.results as Array<Record<string, unknown>> | undefined;
-        if (!Array.isArray(results)) {
-          issues.push('watchNext: results array missing');
-        } else {
-          for (const item of results.slice(0, 5)) {
-            if ((item as Record<string, unknown>)?.compactVideoRenderer) {
-              foundVideos = true;
-              const cvr = (item as Record<string, unknown>).compactVideoRenderer as Record<string, unknown>;
-              if (!cvr.videoId) issues.push('video: missing videoId');
-              break;
-            }
-          }
-        }
-      }
-    }
-
-    // ── Update health tracker ─────────────────────────────────────────────
-    if (!wasRelevantResponse) return; // Not a response we validate (e.g. search, reel)
 
     schemaTracker.totalChecked++;
-    const uniqueIssues = [...new Set(issues)];
-
-    if (foundVideos && uniqueIssues.length === 0) {
-      // Fully healthy
+    if (issues.length === 0) {
       schemaTracker.consecutiveFailures = 0;
       schemaTracker.lastIssues = [];
-    } else if (foundVideos && uniqueIssues.length > 0) {
-      // Found videos but some fields missing — degraded
-      schemaTracker.consecutiveFailures++;
-      schemaTracker.lastIssues = uniqueIssues;
-      console.warn('[FeedForge] Schema degraded:', uniqueIssues);
     } else {
-      // No videos found where expected — broken
       schemaTracker.consecutiveFailures++;
-      schemaTracker.lastIssues = uniqueIssues.length > 0 ? uniqueIssues : ['No video renderers found in expected location'];
-      console.error('[FeedForge] Schema broken:', schemaTracker.lastIssues);
+      schemaTracker.lastIssues = issues;
+      console.warn('[FeedForge] Schema issues detected:', issues);
     }
 
     dispatchHealthEvent();
   }
 
-  // ─── Filter Helpers (inline, since we can't import modules in MAIN world) ──
-
-  function filterRichGridItems(
-    items: Array<Record<string, unknown>>,
-    settings: Record<string, unknown>,
-    snoozes: Array<{ id: string; type: string; expiresAt: number }>
-  ): { items: Array<Record<string, unknown>>; snoozed: number; capped: number; velocity: number } {
-    // Extract video renderers, apply filters, reconstruct
-    const now = Date.now();
-    const activeSnoozes = snoozes.filter((s) => s.expiresAt > now);
-    const maxPerChannel = (settings.maxVideosPerChannel as number) ?? 2;
-    let snoozed = 0;
-    let capped = 0;
-    let velocity = 0;
-
-    const result = items.filter((item) => {
-      const richItem = item?.richItemRenderer as Record<string, unknown> | undefined;
-      if (!richItem) return true; // Not a video item, keep (e.g. section, continuation)
-
-      const content = richItem.content as Record<string, unknown> | undefined;
-      const video = content?.videoRenderer as Record<string, unknown> | undefined;
-      if (!video) return true; // Not a standard video
-
-      // ── Snooze check ────────────────────────────────────────────────────
-      if (activeSnoozes.length > 0) {
-        const videoId = video.videoId as string | undefined;
-        const channelId = getChannelId(video);
-        const channelName = getChannelName(video).toLowerCase();
-        const title = getTitle(video).toLowerCase();
-
-        for (const snooze of activeSnoozes) {
-          const keyword = snooze.id.toLowerCase();
-          if (
-            (snooze.type === 'video' && snooze.id === videoId) ||
-            (snooze.type === 'channel' && snooze.id === channelId) ||
-            (snooze.type === 'keyword' && (title.includes(keyword) || channelName.includes(keyword)))
-          ) {
-            console.log(`[FeedForge] Snoozed: "${title.slice(0, 50)}" (matched ${snooze.type}: "${snooze.id}")`);
-            snoozed++;
-            return false;
-          }
-        }
-      } else {
-        // Log if no active snoozes (helps debug expired snoozes)
-        if (items.indexOf(item) === 0) {
-          console.log(`[FeedForge] No active snoozes (total snoozes received: ${snoozes.length})`);
-        }
-      }
-
-      // ── Channel cap check ─────────────────────────────────────────────
-      if (settings.channelCapEnabled) {
-        const channelKey = getChannelId(video) || getChannelName(video);
-        if (channelKey) {
-          const count = feedState.channelCounts.get(channelKey) ?? 0;
-          if (count >= maxPerChannel) {
-            capped++;
-            return false;
-          }
-          feedState.channelCounts.set(channelKey, count + 1);
-        }
-      }
-
-      // ── Velocity check ────────────────────────────────────────────────
-      if (settings.velocityEnabled && settings.velocityMode !== 'off') {
-        const viewCount = parseViews(getViewCountText(video));
-        const hoursAgo = parseAge(
-          (video.publishedTimeText as Record<string, unknown>)?.simpleText as string | undefined
-        );
-
-        // Unknown age → unknown velocity → keep conservatively
-        if (hoursAgo === null) return true;
-
-        const velo = hoursAgo > 0 ? viewCount / hoursAgo : 0;
-
-        if (settings.velocityMode === 'hide-viral') {
-          if (velo > ((settings.viralThreshold as number) ?? 50000)) {
-            velocity++;
-            return false;
-          }
-        } else if (settings.velocityMode === 'gems-only') {
-          const meetsVelocity = velo >= ((settings.gemMinVelocity as number) ?? 100);
-          const isHidden = viewCount <= ((settings.gemMaxTotalViews as number) ?? 100000);
-          if (!(meetsVelocity && isHidden)) {
-            velocity++;
-            return false;
-          }
-        }
-      }
-
-      return true;
-    });
-
-    return { items: result, snoozed, capped, velocity };
+  function serializeReport(report: ResponseFilterReport): Record<string, unknown> {
+    return {
+      endpoint: report.endpoint,
+      discoveredCount: report.discoveredCount,
+      acceptedCount: report.acceptedCount,
+      rejectedCount: report.rejectedCount,
+      snoozed: report.snoozed,
+      capped: report.capped,
+      velocity: report.velocity,
+      missingVideoId: report.missingVideoId,
+      missingTitle: report.missingTitle,
+      rendererCounts: report.rendererCounts,
+      unknownRenderers: report.unknownRenderers,
+      sampleRejections: report.rejections.slice(0, 15),
+    };
   }
 
-  function filterCompactVideoItems(
-    items: Array<Record<string, unknown>>,
-    settings: Record<string, unknown>,
-    snoozes: Array<{ id: string; type: string; expiresAt: number }>
-  ): { items: Array<Record<string, unknown>>; snoozed: number; capped: number; velocity: number } {
-    const now = Date.now();
-    const activeSnoozes = snoozes.filter((s) => s.expiresAt > now);
-    const maxPerChannel = (settings.maxVideosPerChannel as number) ?? 2;
-    let snoozed = 0;
-    let capped = 0;
+  // ─── Core API Response Processing ───────────────────────────────────────────
 
-    const result = items.filter((item) => {
-      const video = item?.compactVideoRenderer as Record<string, unknown> | undefined;
-      if (!video) return true;
-
-      // ── Snooze check ────────────────────────────────────────────────────
-      if (activeSnoozes.length > 0) {
-        const videoId = video.videoId as string | undefined;
-        const channelId = getChannelId(video);
-        const title = getTitle(video).toLowerCase();
-
-        for (const snooze of activeSnoozes) {
-          if (
-            (snooze.type === 'video' && snooze.id === videoId) ||
-            (snooze.type === 'channel' && snooze.id === channelId) ||
-            (snooze.type === 'keyword' && title.includes(snooze.id.toLowerCase()))
-          ) {
-            snoozed++;
-            return false;
-          }
-        }
-      }
-
-      // ── Channel cap check ─────────────────────────────────────────────
-      if (settings.channelCapEnabled) {
-        const channelKey = getChannelId(video) || getChannelName(video);
-        if (channelKey) {
-          const count = feedState.channelCounts.get(channelKey) ?? 0;
-          if (count >= maxPerChannel) {
-            capped++;
-            return false;
-          }
-          feedState.channelCounts.set(channelKey, count + 1);
-        }
-      }
-
-      return true;
-    });
-
-    return { items: result, snoozed, capped, velocity: 0 };
-  }
-
-  // ─── Inline Parsers (can't import modules in MAIN world) ───────────────────
-
-  function getTitle(video: Record<string, unknown>): string {
-    const title = video.title as Record<string, unknown> | undefined;
-    const runs = title?.runs as Array<{ text: string }> | undefined;
-    return runs?.map((r) => r.text).join('') ?? '';
-  }
-
-  function getChannelName(video: Record<string, unknown>): string {
-    const longByline = video.longBylineText as Record<string, unknown> | undefined;
-    const shortByline = video.shortBylineText as Record<string, unknown> | undefined;
-    const runs = (longByline?.runs ?? shortByline?.runs) as Array<{ text: string }> | undefined;
-    return runs?.[0]?.text ?? '';
-  }
-
-  function getChannelId(video: Record<string, unknown>): string {
-    const longByline = video.longBylineText as Record<string, unknown> | undefined;
-    const shortByline = video.shortBylineText as Record<string, unknown> | undefined;
-    const runs = (longByline?.runs ?? shortByline?.runs) as
-      | Array<{
-          navigationEndpoint?: { browseEndpoint?: { browseId?: string } };
-        }>
-      | undefined;
-    return runs?.[0]?.navigationEndpoint?.browseEndpoint?.browseId ?? '';
-  }
-
-  function getViewCountText(video: Record<string, unknown>): string {
-    const viewCount = video.viewCountText as Record<string, unknown> | undefined;
-    if (viewCount?.simpleText) return viewCount.simpleText as string;
-    const runs = viewCount?.runs as Array<{ text: string }> | undefined;
-    return runs?.map((r) => r.text).join('') ?? '';
-  }
-
-  function parseViews(text: string): number {
-    if (!text) return 0;
-    const cleaned = text.toLowerCase().replace(/views?/gi, '').replace(/,/g, '').replace(/\s+/g, '').trim();
-    if (!cleaned) return 0;
-    const match = cleaned.match(/^([\d.]+)([kmbt])?$/i);
-    if (match) {
-      const num = parseFloat(match[1]);
-      switch (match[2]?.toLowerCase()) {
-        case 'k': return Math.round(num * 1000);
-        case 'm': return Math.round(num * 1000000);
-        case 'b': return Math.round(num * 1000000000);
-        case 't': return Math.round(num * 1000000000000);
-        default: return Math.round(num);
-      }
-    }
-    return Math.round(parseFloat(cleaned)) || 0;
-  }
-
-  function parseAge(text: string | undefined): number | null {
-    if (!text) return null;
-    const match = text.toLowerCase().match(/(\d+)\s*(second|minute|hour|day|week|month|year)s?\s*ago/);
-    if (!match) {
-      if (text.toLowerCase().includes('just now') || text.toLowerCase().includes('moment')) {
-        return 0.01;
-      }
+  function processResponseBody(url: string, body: unknown): ResponseFilterReport | null {
+    if (!pipelineConfig || !pipelineConfig.settings?.enabled) {
       return null;
     }
-    const amount = parseInt(match[1], 10);
-    switch (match[2]) {
-      case 'second': return amount / 3600;
-      case 'minute': return amount / 60;
-      case 'hour': return amount;
-      case 'day': return amount * 24;
-      case 'week': return amount * 168;
-      case 'month': return amount * 720;
-      case 'year': return amount * 8760;
-      default: return null;
-    }
-  }
-
-  // ─── DOM-Level Filtering (fallback for server-side rendered content) ────────
-  //
-  // YouTube embeds the initial feed data inline in the HTML (ytInitialData),
-  // so fetch interception misses the first page load. This MutationObserver
-  // watches for rendered video elements and hides ones matching active filters.
-  //
-  // NOTE: YouTube's DOM uses yt-lockup-view-model for video cards (as of 2026).
-  // Title: h3 a (inside the lockup) or #video-title (legacy)
-  // Channel: yt-content-metadata-view-model a or #channel-name (legacy)
-
-  let domObserverStarted = false;
-
-  /**
-   * Extract title text from a video card element using multiple selector
-   * strategies to handle YouTube's evolving DOM structure.
-   */
-  function extractTitle(el: Element): string {
-    // New lockup model (2026+): title is in h3 > a
-    const lockupTitle = el.querySelector('yt-lockup-view-model h3 a');
-    if (lockupTitle?.textContent) return lockupTitle.textContent.trim();
-
-    // Try the lockup title class directly
-    const lockupTitleClass = el.querySelector('a[class*="lockup"][class*="title"], a[class*="Title"]');
-    if (lockupTitleClass?.textContent) return lockupTitleClass.textContent.trim();
-
-    // Legacy selectors
-    const legacyTitle = el.querySelector('#video-title, #video-title-link, a#video-title-link');
-    if (legacyTitle?.textContent) return legacyTitle.textContent.trim();
-
-    // Broadest fallback: any h3 text or aria-label on the element
-    const h3 = el.querySelector('h3');
-    if (h3?.textContent) return h3.textContent.trim();
-
-    const ariaLabel = el.getAttribute('aria-label') || el.querySelector('[aria-label]')?.getAttribute('aria-label');
-    if (ariaLabel) return ariaLabel.trim();
-
-    return '';
-  }
-
-  /**
-   * Extract channel name from a video card element.
-   */
-  function extractChannel(el: Element): string {
-    // New lockup model (2026+): channel is in yt-content-metadata-view-model
-    const metadataLink = el.querySelector('yt-content-metadata-view-model a');
-    if (metadataLink?.textContent) return metadataLink.textContent.trim();
-
-    // Try attributed string links in the metadata area
-    const attrLink = el.querySelector('.ytAttributedStringLink, a[class*="attributed"]');
-    if (attrLink?.textContent) return attrLink.textContent.trim();
-
-    // Legacy selectors
-    const legacyChannel = el.querySelector('#channel-name #text, ytd-channel-name #text, ytd-channel-name a');
-    if (legacyChannel?.textContent) return legacyChannel.textContent.trim();
-
-    // Fallback: any second link text (first is usually the title)
-    const allLinks = el.querySelectorAll('a[href*="/@"], a[href*="/channel/"]');
-    for (const link of allLinks) {
-      const text = link.textContent?.trim();
-      if (text && text.length > 0 && text.length < 80) return text;
+    if (!body || typeof body !== 'object') {
+      return null;
     }
 
-    return '';
-  }
+    ensureFeedUrlCurrent();
 
-  function filterRenderedVideos(root?: Element): void {
-    if (!pipelineConfig) return;
-    const settings = pipelineConfig.settings as Record<string, unknown>;
-    if (!settings?.enabled) return;
-
-    const now = Date.now();
-    const snoozes = (pipelineConfig.snoozes as Array<{ id: string; type: string; expiresAt: number }>)
-      .filter((s) => s.expiresAt > now);
-
-    const hasSnoozes = snoozes.length > 0;
-    const hasChannelCap = !!settings.channelCapEnabled;
-    const maxPerChannel = (settings.maxVideosPerChannel as number) ?? 2;
-
-    // Nothing to filter at DOM level
-    if (!hasSnoozes && !hasChannelCap) return;
-
-    const container = root || document;
-
-    // Home feed items
-    const richItems = container.querySelectorAll(
-      'ytd-rich-item-renderer:not([data-feedforge-filtered])'
+    const endpoint = extractEndpoint(url);
+    const report = filterApiResponse(
+      body,
+      endpoint,
+      pipelineConfig.settings,
+      pipelineConfig.snoozes ?? [],
+      channelCapState
     );
 
-    let hiddenCount = 0;
-    richItems.forEach((el) => {
-      el.setAttribute('data-feedforge-filtered', 'true');
-      const title = extractTitle(el).toLowerCase();
-      const channel = extractChannel(el).toLowerCase();
+    lastReport = report;
 
-      // ── Snooze check ──
-      if (hasSnoozes) {
-        for (const snooze of snoozes) {
-          const keyword = snooze.id.toLowerCase();
-          if (
-            (snooze.type === 'keyword' && (title.includes(keyword) || channel.includes(keyword))) ||
-            (snooze.type === 'channel' && channel === keyword)
-          ) {
-            (el as HTMLElement).style.display = 'none';
-            hiddenCount++;
-            console.log(`[FeedForge] DOM filter: hidden "${title.slice(0, 60)}" (matched: "${snooze.id}")`);
-            return;
-          }
-        }
-      }
-
-      // ── Channel cap check (DOM-level) ──
-      if (hasChannelCap && channel) {
-        const count = feedState.channelCounts.get(channel) ?? 0;
-        if (count >= maxPerChannel) {
-          (el as HTMLElement).style.display = 'none';
-          hiddenCount++;
-          return;
-        }
-        feedState.channelCounts.set(channel, count + 1);
-      }
-    });
-
-    // Watch sidebar items (compact video renderers)
-    const compactItems = container.querySelectorAll(
-      'ytd-compact-video-renderer:not([data-feedforge-filtered])'
-    );
-    compactItems.forEach((el) => {
-      el.setAttribute('data-feedforge-filtered', 'true');
-      const title = extractTitle(el).toLowerCase();
-      const channel = extractChannel(el).toLowerCase();
-
-      if (hasSnoozes) {
-        for (const snooze of snoozes) {
-          const keyword = snooze.id.toLowerCase();
-          if (
-            (snooze.type === 'keyword' && (title.includes(keyword) || channel.includes(keyword))) ||
-            (snooze.type === 'channel' && channel === keyword)
-          ) {
-            (el as HTMLElement).style.display = 'none';
-            hiddenCount++;
-            return;
-          }
-        }
-      }
-
-      if (hasChannelCap && channel) {
-        const count = feedState.channelCounts.get(channel) ?? 0;
-        if (count >= maxPerChannel) {
-          (el as HTMLElement).style.display = 'none';
-          hiddenCount++;
-          return;
-        }
-        feedState.channelCounts.set(channel, count + 1);
-      }
-    });
-
-    // Shorts shelf items
-    const shortsItems = container.querySelectorAll(
-      'ytd-reel-item-renderer:not([data-feedforge-filtered])'
-    );
-    shortsItems.forEach((el) => {
-      el.setAttribute('data-feedforge-filtered', 'true');
-      const title = (el.querySelector('#headline, [id*="title"]')?.textContent ?? '').toLowerCase();
-
-      if (hasSnoozes) {
-        for (const snooze of snoozes) {
-          if (snooze.type === 'keyword' && title.includes(snooze.id.toLowerCase())) {
-            (el as HTMLElement).style.display = 'none';
-            hiddenCount++;
-            return;
-          }
-        }
-      }
-    });
-
-    if (hiddenCount > 0) {
-      console.log(`[FeedForge] DOM filter pass: hidden ${hiddenCount} video(s)`);
+    for (const [videoId, candidate] of report.candidatesByVideoId) {
+      knownCandidatesByVideoId.set(videoId, candidate);
+    }
+    for (const id of report.acceptedVideoIds) {
+      apiAcceptedVideoIds.add(id);
+      apiRejectedVideoIds.delete(id);
+    }
+    for (const id of report.rejectedVideoIds) {
+      apiRejectedVideoIds.add(id);
+      apiAcceptedVideoIds.delete(id);
     }
 
-    // Start the MutationObserver for future additions (once)
-    if (!domObserverStarted && document.body) {
-      domObserverStarted = true;
-      const observer = new MutationObserver((mutations) => {
-        let hasNewItems = false;
-        for (const mutation of mutations) {
-          for (const node of mutation.addedNodes) {
-            if (node instanceof HTMLElement) {
-              if (
-                node.tagName === 'YTD-RICH-ITEM-RENDERER' ||
-                node.tagName === 'YTD-COMPACT-VIDEO-RENDERER' ||
-                node.tagName === 'YTD-REEL-ITEM-RENDERER' ||
-                node.querySelector?.('ytd-rich-item-renderer, ytd-compact-video-renderer, ytd-reel-item-renderer')
-              ) {
-                hasNewItems = true;
-              }
+    if (isDebugEnabled()) {
+      console.log(`[FeedForge:debug] ${endpoint}`, serializeReport(report));
+    } else if (report.rejectedCount > 0 || report.unknownRenderers.length > 0) {
+      console.log(
+        `[FeedForge] ${endpoint}: ${report.discoveredCount} found, ${report.acceptedCount} kept, ` +
+        `${report.rejectedCount} rejected (snoozed:${report.snoozed} capped:${report.capped} velocity:${report.velocity})` +
+        (report.unknownRenderers.length > 0
+          ? ` | unknown: ${[...new Set(report.unknownRenderers.map((u) => u.key))].join(', ')}`
+          : '')
+      );
+    }
+
+    if (report.rejectedCount > 0) {
+      dispatchToContent('FILTER_STATS', {
+        snoozed: report.snoozed,
+        capped: report.capped,
+        velocity: report.velocity,
+      });
+    }
+
+    updateSchemaHealth(report, body);
+    return report;
+  }
+
+  function buildFilteredResponse(original: Response, filteredBody: unknown): Response {
+    const headers = new Headers(original.headers);
+    // Body length and transfer encoding change after re-serialization
+    headers.delete('content-length');
+    headers.delete('content-encoding');
+    if (!headers.get('content-type')?.includes('json')) {
+      headers.set('content-type', 'application/json; charset=UTF-8');
+    }
+
+    return new Response(JSON.stringify(filteredBody), {
+      status: original.status,
+      statusText: original.statusText,
+      headers,
+    });
+  }
+
+  // ─── Navigation Listeners ───────────────────────────────────────────────────
+
+  window.addEventListener('yt-navigate-start', () => {
+    resetFeedState('yt-navigate-start');
+  });
+
+  window.addEventListener('popstate', () => {
+    ensureFeedUrlCurrent();
+  });
+
+  // ─── Config Updates from Content Script ─────────────────────────────────────
+
+  window.addEventListener(CONTENT_TO_MAIN_EVENT, ((event: CustomEvent) => {
+    let data: Record<string, unknown> | null = null;
+    try {
+      data = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
+    } catch {
+      return;
+    }
+
+    if (data?.type !== 'PIPELINE_CONFIG') return;
+
+    const payloadJson = JSON.stringify(data.payload);
+    if (payloadJson === lastConfigJson) {
+      // Unchanged config re-pushed (e.g. on yt-navigate-finish) — avoid resetting mid-feed state
+      ensureDomObserver();
+      scheduleDomFilter(false);
+      return;
+    }
+
+    lastConfigJson = payloadJson;
+    pipelineConfig = data.payload as PipelineConfigPayload;
+    configVersion++;
+    // Re-evaluate API-accepted/rejected state on config change so DOM can unhide/re-hide accurately
+    apiAcceptedVideoIds.clear();
+    apiRejectedVideoIds.clear();
+
+    debugLog('Pipeline config updated', {
+      configVersion,
+      enabled: pipelineConfig?.settings?.enabled,
+      snoozes: pipelineConfig?.snoozes?.length ?? 0,
+      channelCapEnabled: pipelineConfig?.settings?.channelCapEnabled,
+      maxVideosPerChannel: pipelineConfig?.settings?.maxVideosPerChannel,
+      velocityEnabled: pipelineConfig?.settings?.velocityEnabled,
+      velocityMode: pipelineConfig?.settings?.velocityMode,
+    });
+
+    ensureDomObserver();
+    scheduleDomFilter(true);
+  }) as EventListener);
+
+  // ─── Fetch Interceptor ──────────────────────────────────────────────────────
+
+  const originalFetch = window.fetch;
+
+  window.fetch = async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input instanceof Request
+            ? input.url
+            : '';
+
+    if (!isTargetApiUrl(url)) {
+      return originalFetch.call(this, input, init);
+    }
+
+    const response = await originalFetch.call(this, input, init);
+
+    if (!response.ok || !pipelineConfig?.settings?.enabled) {
+      return response;
+    }
+
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!contentType.includes('json')) {
+      return response;
+    }
+
+    try {
+      const cloned = response.clone();
+      const body = await cloned.json();
+      const report = processResponseBody(url, body);
+
+      // Preserve the original Response instance untouched when nothing was filtered
+      if (!report || report.rejectedCount === 0) {
+        return response;
+      }
+
+      return buildFilteredResponse(response, body);
+    } catch (error) {
+      console.error('[FeedForge] Error filtering fetch response (returning original):', error);
+      // Never re-fire originalFetch — return the untouched original response
+      return response;
+    }
+  };
+
+  // ─── XMLHttpRequest Fallback Interceptor ────────────────────────────────────
+
+  const xhrOpen = XMLHttpRequest.prototype.open;
+  const xhrSend = XMLHttpRequest.prototype.send;
+  const xhrUrls = new WeakMap<XMLHttpRequest, string>();
+
+  XMLHttpRequest.prototype.open = function (
+    this: XMLHttpRequest,
+    method: string,
+    url: string | URL,
+    async?: boolean,
+    username?: string | null,
+    password?: string | null
+  ): void {
+    const urlStr = typeof url === 'string' ? url : url.href;
+    xhrUrls.set(this, urlStr);
+    return xhrOpen.call(this, method, url, async ?? true, username ?? null, password ?? null);
+  } as typeof xhrOpen;
+
+  XMLHttpRequest.prototype.send = function (
+    this: XMLHttpRequest,
+    body?: Document | XMLHttpRequestBodyInit | null
+  ): void {
+    const url = xhrUrls.get(this) ?? '';
+    if (isTargetApiUrl(url)) {
+      let cachedReady = false;
+      let cachedText: string | null = null;
+      let cachedJson: unknown = null;
+
+      const textDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText');
+      const respDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
+
+      const ensureProcessed = (): void => {
+        if (cachedReady || this.readyState !== 4 || !pipelineConfig?.settings?.enabled) return;
+        cachedReady = true;
+        try {
+          if (this.responseType === '' || this.responseType === 'text') {
+            const rawText = textDesc?.get?.call(this) as string;
+            if (!rawText) return;
+            const parsed = JSON.parse(rawText);
+            const report = processResponseBody(url, parsed);
+            if (report && report.rejectedCount > 0) {
+              cachedText = JSON.stringify(parsed);
+            }
+          } else if (this.responseType === 'json') {
+            const rawJson = respDesc?.get?.call(this);
+            if (!rawJson || typeof rawJson !== 'object') return;
+            const report = processResponseBody(url, rawJson);
+            if (report && report.rejectedCount > 0) {
+              cachedJson = rawJson;
             }
           }
+        } catch (err) {
+          debugLog('XHR intercept skipped due to error:', err);
         }
-        if (hasNewItems) {
-          // Debounce — wait for batch of elements to be added
-          requestAnimationFrame(() => filterRenderedVideos());
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
-      console.log('[FeedForge] DOM observer started for initial/fallback filtering');
+      };
+
+      if (textDesc?.get) {
+        Object.defineProperty(this, 'responseText', {
+          configurable: true,
+          get: () => {
+            ensureProcessed();
+            return cachedText ?? (textDesc.get!.call(this) as string);
+          },
+        });
+      }
+
+      if (respDesc?.get) {
+        Object.defineProperty(this, 'response', {
+          configurable: true,
+          get: () => {
+            ensureProcessed();
+            if (this.responseType === 'json' && cachedJson !== null) return cachedJson;
+            if ((this.responseType === '' || this.responseType === 'text') && cachedText !== null) {
+              return cachedText;
+            }
+            return respDesc.get!.call(this);
+          },
+        });
+      }
+    }
+
+    return xhrSend.call(this, body ?? null);
+  };
+
+  // ─── DOM Safety Net (MutationObserver) ──────────────────────────────────────
+
+  function getTopLevelCardElements(): HTMLElement[] {
+    const matched = document.querySelectorAll(CARD_SELECTOR);
+    const result: HTMLElement[] = [];
+    matched.forEach((node) => {
+      if (!(node instanceof HTMLElement)) return;
+      // Avoid double-evaluating a yt-lockup-view-model nested inside an outer card element
+      if (node.tagName === 'YT-LOCKUP-VIEW-MODEL' && node.parentElement?.closest(OUTER_CARD_SELECTOR)) {
+        return;
+      }
+      result.push(node);
+    });
+    return result;
+  }
+
+  function setCardHidden(el: HTMLElement, hidden: boolean): void {
+    if (hidden) {
+      if (el.dataset.feedforgeHidden !== 'true') {
+        el.dataset.feedforgePrevDisplay = el.style.display;
+        el.dataset.feedforgeHidden = 'true';
+        el.style.display = 'none';
+      }
+    } else if (el.dataset.feedforgeHidden === 'true') {
+      el.style.display = el.dataset.feedforgePrevDisplay ?? '';
+      delete el.dataset.feedforgePrevDisplay;
+      delete el.dataset.feedforgeHidden;
     }
   }
 
-  console.log('[FeedForge] MAIN world interceptor loaded — fetch patched');
+  function extractDomCandidate(el: HTMLElement): VideoCandidate {
+    // 1. Video ID from watch/shorts link
+    let videoId = '';
+    const videoLink = el.querySelector('a[href*="watch?v="], a[href*="/shorts/"]');
+    if (videoLink) {
+      videoId = extractVideoIdFromUrl(videoLink.getAttribute('href') ?? undefined);
+    }
+
+    // 2. If we indexed this videoId from API or ytInitialData, start with that richer metadata
+    const indexed = videoId ? knownCandidatesByVideoId.get(videoId) : undefined;
+    if (indexed) {
+      return indexed;
+    }
+
+    // 3. Extract title
+    const titleEl =
+      el.querySelector('yt-lockup-view-model h3 a, h3 a') ??
+      el.querySelector('#video-title, #video-title-link, a#video-title-link') ??
+      el.querySelector('#headline, [id*="title"]') ??
+      el.querySelector('h3');
+    const title =
+      titleEl?.textContent?.trim() ||
+      el.getAttribute('aria-label')?.trim() ||
+      el.querySelector('[aria-label]')?.getAttribute('aria-label')?.trim() ||
+      '';
+
+    // 4. Extract channel identity (ID, @handle, name)
+    let channelId = '';
+    let channelHandle = '';
+    let channelName = '';
+
+    const channelLinks = el.querySelectorAll(
+      'yt-content-metadata-view-model a, ytd-channel-name a, a[href*="/@"], a[href*="/channel/"]'
+    );
+    for (const link of channelLinks) {
+      const href = link.getAttribute('href') ?? '';
+      if (!channelId) {
+        const idMatch = href.match(/\/channel\/(UC[a-zA-Z0-9_-]+)/);
+        if (idMatch) channelId = idMatch[1];
+      }
+      if (!channelHandle) {
+        const handleMatch = href.match(/\/(@[^/?#]+)/);
+        if (handleMatch) channelHandle = handleMatch[1];
+      }
+      const txt = link.textContent?.trim() ?? '';
+      if (!channelName && txt && txt.length < 100 && (href.includes('/@') || href.includes('/channel/'))) {
+        channelName = txt;
+      }
+    }
+
+    if (!channelName) {
+      const fallbackChannel = el.querySelector(
+        'yt-content-metadata-view-model a, #channel-name #text, ytd-channel-name #text'
+      );
+      channelName = fallbackChannel?.textContent?.trim() ?? '';
+    }
+
+    // 5. Extract view count & published age text from DOM metadata lines
+    let viewCountText = '';
+    let publishedTimeText = '';
+
+    const metaNodes = el.querySelectorAll(
+      '#metadata-line span, .inline-metadata-item, yt-content-metadata-view-model span'
+    );
+    metaNodes.forEach((node) => {
+      const text = node.textContent?.trim() ?? '';
+      if (!text) return;
+      if (!viewCountText && (/\b(views?|watching)\b/i.test(text) || /\bno\s+views?\b/i.test(text))) {
+        viewCountText = text;
+      } else if (!publishedTimeText && parsePublishedAgo(text) !== null) {
+        publishedTimeText = text;
+      }
+    });
+
+    const viewCount = parseViewCountNullable(viewCountText);
+    const hoursAgo = parsePublishedAgo(publishedTimeText);
+    const viewVelocity = calculateViewVelocity(viewCount, hoursAgo);
+
+    return {
+      videoId,
+      title,
+      channelName,
+      channelId,
+      channelHandle,
+      viewCountText,
+      viewCount,
+      publishedTimeText,
+      hoursAgo,
+      viewVelocity,
+      rendererType: el.tagName.toLowerCase(),
+      path: `dom:${el.tagName.toLowerCase()}`,
+    };
+  }
+
+  function filterRenderedVideos(forceFullReeval = false): void {
+    ensureFeedUrlCurrent();
+    indexInitialDataIfAvailable();
+
+    const cards = getTopLevelCardElements();
+
+    // If disabled or no config, make sure nothing remains hidden
+    if (!pipelineConfig || !pipelineConfig.settings?.enabled) {
+      for (const el of cards) {
+        setCardHidden(el, false);
+        delete el.dataset.feedforgeVersion;
+      }
+      return;
+    }
+
+    const settings = pipelineConfig.settings;
+    const compiledSnoozes = compileActiveSnoozes(pipelineConfig.snoozes ?? []);
+    const currentVersionStr = String(configVersion);
+
+    if (forceFullReeval) {
+      channelCapState.reset();
+    }
+
+    let hiddenThisPass = 0;
+    let snoozedThisPass = 0;
+    let cappedThisPass = 0;
+    let velocityThisPass = 0;
+
+    for (const el of cards) {
+      if (!forceFullReeval && el.dataset.feedforgeVersion === currentVersionStr) {
+        continue;
+      }
+
+      if (forceFullReeval) {
+        setCardHidden(el, false);
+      }
+
+      const candidate = extractDomCandidate(el);
+      el.dataset.feedforgeVersion = currentVersionStr;
+
+      // Catch videos that were rejected by the API pass but still rendered anyway
+      if (candidate.videoId && apiRejectedVideoIds.has(candidate.videoId)) {
+        setCardHidden(el, true);
+        hiddenThisPass++;
+        debugLog(`DOM safety net caught API-rejected video: ${candidate.videoId} ("${candidate.title.slice(0, 50)}")`);
+        continue;
+      }
+
+      // Skip re-counting videos already accepted by the API pass on this config version
+      if (!forceFullReeval && candidate.videoId && apiAcceptedVideoIds.has(candidate.videoId)) {
+        setCardHidden(el, false);
+        continue;
+      }
+
+      const decision = evaluateCandidate(
+        candidate,
+        settings,
+        compiledSnoozes,
+        channelCapState
+      );
+
+      if (decision.accepted) {
+        setCardHidden(el, false);
+      } else {
+        setCardHidden(el, true);
+        hiddenThisPass++;
+        if (decision.filter === 'snooze') snoozedThisPass++;
+        else if (decision.filter === 'channel-cap') cappedThisPass++;
+        else if (decision.filter === 'velocity') velocityThisPass++;
+        debugLog(
+          `DOM filter hid [${candidate.rendererType}] "${candidate.title.slice(0, 50)}" (${decision.reason})`
+        );
+      }
+    }
+
+    if (hiddenThisPass > 0) {
+      console.log(
+        `[FeedForge] DOM fallback hid ${hiddenThisPass} video(s) ` +
+        `(snoozed:${snoozedThisPass} capped:${cappedThisPass} velocity:${velocityThisPass})`
+      );
+      if (snoozedThisPass + cappedThisPass + velocityThisPass > 0) {
+        dispatchToContent('FILTER_STATS', {
+          snoozed: snoozedThisPass,
+          capped: cappedThisPass,
+          velocity: velocityThisPass,
+        });
+      }
+    }
+  }
+
+  let pendingForceFullReeval = false;
+  function scheduleDomFilter(forceFullReeval = false): void {
+    if (forceFullReeval) pendingForceFullReeval = true;
+    if (domRefilterScheduled) return;
+    domRefilterScheduled = true;
+    requestAnimationFrame(() => {
+      domRefilterScheduled = false;
+      const force = pendingForceFullReeval;
+      pendingForceFullReeval = false;
+      filterRenderedVideos(force);
+    });
+  }
+
+  function ensureDomObserver(): void {
+    if (domObserverStarted) return;
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', () => ensureDomObserver(), { once: true });
+      return;
+    }
+
+    domObserverStarted = true;
+    const observer = new MutationObserver((mutations) => {
+      let hasNewCards = false;
+      for (const mutation of mutations) {
+        for (const node of mutation.addedNodes) {
+          if (!(node instanceof HTMLElement)) continue;
+          if (CARD_TAG_NAMES.has(node.tagName) || node.querySelector?.(CARD_SELECTOR)) {
+            hasNewCards = true;
+            break;
+          }
+        }
+        if (hasNewCards) break;
+      }
+
+      if (hasNewCards) {
+        scheduleDomFilter(false);
+      }
+    });
+
+    observer.observe(document.body, { childList: true, subtree: true });
+    debugLog('DOM MutationObserver started');
+  }
+
+  // ─── Debug Console Helper ───────────────────────────────────────────────────
+
+  window.__feedforge = {
+    setDebug(enabled: boolean) {
+      window.__feedforgeDebug = enabled;
+      try {
+        localStorage.setItem('feedforge:debug', enabled ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      console.log(`[FeedForge] Debug logging ${enabled ? 'enabled' : 'disabled'}`);
+    },
+    getState() {
+      return {
+        feedUrl,
+        configVersion,
+        debugEnabled: isDebugEnabled(),
+        settings: pipelineConfig?.settings ?? null,
+        snoozeCount: pipelineConfig?.snoozes?.length ?? 0,
+        channelCounts: Object.fromEntries(channelCapState.counts),
+        countedVideoIds: channelCapState.countedVideoIds.size,
+        apiAcceptedVideoIds: apiAcceptedVideoIds.size,
+        apiRejectedVideoIds: apiRejectedVideoIds.size,
+        knownCandidatesByVideoId: knownCandidatesByVideoId.size,
+        schemaTracker: { ...schemaTracker },
+      };
+    },
+    getLastReport() {
+      return lastReport ? serializeReport(lastReport) : null;
+    },
+    resetState() {
+      resetFeedState('manual');
+      scheduleDomFilter(true);
+    },
+    refilterDom() {
+      scheduleDomFilter(true);
+    },
+  };
+
+  ensureDomObserver();
+  console.log('[FeedForge] MAIN world interceptor loaded — fetch & XHR patched');
 });

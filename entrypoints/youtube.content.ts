@@ -75,9 +75,13 @@ export default defineContentScript({
       pushConfigToMainWorld();
     });
 
-    // Also listen for storage changes
-    browser.storage.onChanged.addListener(() => {
-      pushConfigToMainWorld();
+    // Only re-push config when settings or snooze entries actually change
+    // (avoid feedback loops when stats or schema health are written to storage)
+    browser.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      if ('feedforge-settings' in changes || 'feedforge-snooze-db' in changes) {
+        pushConfigToMainWorld();
+      }
     });
   },
 });

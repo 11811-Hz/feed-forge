@@ -121,6 +121,30 @@ export interface NormalizedVideo {
   viewVelocity: number; // views per hour
 }
 
+/** Normalized video candidate used across API discovery, filters, and DOM fallback */
+export interface VideoCandidate {
+  videoId: string;
+  title: string;
+  channelName: string;
+  channelId: string;
+  channelHandle: string;
+  viewCountText: string;
+  viewCount: number | null; // null = unknown (distinct from genuine 0 views)
+  publishedTimeText: string;
+  hoursAgo: number | null; // null = unknown (distinct from very old / Infinity)
+  viewVelocity: number | null; // views/hour, null when viewCount or hoursAgo is unknown
+  rendererType: string;
+  path: string;
+  raw?: Record<string, unknown>;
+}
+
+/** Decision produced by running a candidate through the filter pipeline */
+export interface FilterDecision {
+  accepted: boolean;
+  filter?: 'snooze' | 'channel-cap' | 'velocity';
+  reason?: string;
+}
+
 /** Snooze entry stored in Chrome Storage */
 export interface SnoozeEntry {
   id: string; // videoId, channelId, or category keyword
@@ -148,6 +172,9 @@ export interface FeedForgeSettings {
   viralThreshold: number; // views/hour above which = viral
   gemMinVelocity: number; // minimum views/hour to qualify as a "gem"
   gemMaxTotalViews: number; // max total views to still count as "hidden"
+
+  // Debugging
+  debugLogging?: boolean;
 }
 
 /** Stats tracked per session */
@@ -170,6 +197,7 @@ export const DEFAULT_SETTINGS: FeedForgeSettings = {
   viralThreshold: 50000, // 50k views/hour
   gemMinVelocity: 100, // 100 views/hour
   gemMaxTotalViews: 100000, // 100k total views
+  debugLogging: false,
 };
 
 /** Schema health status — detects when YouTube changes their JSON format */

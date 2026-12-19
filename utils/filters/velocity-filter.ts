@@ -1,20 +1,71 @@
 /**
  * View Velocity Filter — surfaces "hidden gems" or hides mega-viral content
  * based on a views-per-hour metric.
- * 
+ *
  * Modes:
  * - "hide-viral": Remove videos above the viral threshold
  * - "gems-only": Keep only videos with high velocity but low total views
  * - "off": No filtering
+ *
+ * Unknown viewCount or unknown age (null velocity) is always handled
+ * explicitly and kept conservatively rather than coerced to 0 views/hour.
  */
 
-import type { FeedForgeSettings, VideoRenderer } from '../types';
-import {
-  parseViewCount,
-  parsePublishedAgo,
-  calculateViewVelocity,
-  extractViewCountText,
-} from '../parsers';
+import type { FeedForgeSettings, VideoCandidate, VideoRenderer } from '../types';
+import { candidateFromVideoRenderer } from '../candidate';
+import { calculateViewVelocity } from '../parsers';
+
+export type VelocitySettings = Pick<
+  FeedForgeSettings,
+  'velocityMode' | 'viralThreshold' | 'gemMinVelocity' | 'gemMaxTotalViews'
+>;
+
+export interface VelocityEvaluation {
+  reject: boolean;
+  reason?: string;
+}
+
+/**
+ * Evaluate a normalized VideoCandidate against the configured velocity mode.
+ */
+export function evaluateVelocity(
+  candidate: Pick<VideoCandidate, 'viewCount' | 'hoursAgo' | 'viewVelocity'>,
+  settings: VelocitySettings
+): VelocityEvaluation {
+  if (settings.velocityMode === 'off') {
+    return { reject: false };
+  }
+
+  const viewCount = candidate.viewCount;
+  const velocity = candidate.viewVelocity ?? calculateViewVelocity(viewCount, candidate.hoursAgo);
+
+  // Unknown age or unknown view count → velocity cannot be determined → keep conservatively
+  if (viewCount === null || velocity === null) {
+    return { reject: false };
+  }
+
+  switch (settings.velocityMode) {
+    case 'hide-viral': {
+      const threshold = settings.viralThreshold ?? 50000;
+      if (velocity > threshold) {
+        return { reject: true, reason: `viral:${velocity}v/h>${threshold}` };
+      }
+      return { reject: false };
+    }
+
+    case 'gems-only': {
+      const minVelocity = settings.gemMinVelocity ?? 100;
+      const maxViews = settings.gemMaxTotalViews ?? 100000;
+      if (velocity >= minVelocity && viewCount <= maxViews) {
+        return { reject: false };
+      }
+      return { reject: true, reason: `gems:${velocity}v/h,${viewCount}v` };
+    }
+
+    default:
+      return { reject: false };
+  }
+}
 
 export interface VelocityFilterResult {
   kept: VideoRenderer[];
@@ -26,53 +77,22 @@ export interface VelocityFilterResult {
  */
 export function applyVelocityFilter(
   videos: VideoRenderer[],
-  settings: Pick<
-    FeedForgeSettings,
-    'velocityMode' | 'viralThreshold' | 'gemMinVelocity' | 'gemMaxTotalViews'
-  >
+  settings: VelocitySettings
 ): VelocityFilterResult {
   if (settings.velocityMode === 'off') {
     return { kept: videos, removed: 0 };
   }
 
   let removed = 0;
-
   const kept = videos.filter((video) => {
-    const viewCountText = extractViewCountText(video);
-    const viewCount = parseViewCount(viewCountText);
-    const hoursAgo = parsePublishedAgo(video.publishedTimeText?.simpleText);
-    const velocity = calculateViewVelocity(viewCount, hoursAgo);
-
-    // If velocity is null (unknown age), keep the video conservatively.
-    // We don't want to silently filter videos just because their age
-    // couldn't be parsed.
-    if (velocity === null) return true;
-
-    switch (settings.velocityMode) {
-      case 'hide-viral':
-        // Remove videos with velocity above threshold
-        if (velocity > settings.viralThreshold) {
-          removed++;
-          return false;
-        }
-        return true;
-
-      case 'gems-only':
-        // Keep only videos with decent velocity but low total views
-        if (
-          velocity >= settings.gemMinVelocity &&
-          viewCount <= settings.gemMaxTotalViews
-        ) {
-          return true;
-        }
-        removed++;
-        return false;
-
-      default:
-        return true;
+    const candidate = candidateFromVideoRenderer(video);
+    const decision = evaluateVelocity(candidate, settings);
+    if (decision.reject) {
+      removed++;
+      return false;
     }
+    return true;
   });
 
   return { kept, removed };
 }
-
