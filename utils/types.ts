@@ -197,7 +197,7 @@ export const DEFAULT_SETTINGS: FeedForgeSettings = {
   viralThreshold: 50000, // 50k views/hour
   gemMinVelocity: 100, // 100 views/hour
   gemMaxTotalViews: 100000, // 100k total views
-  debugLogging: false,
+  debugLogging: true,
 };
 
 /** Schema health status — detects when YouTube changes their JSON format */

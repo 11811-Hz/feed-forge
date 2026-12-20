@@ -105,7 +105,9 @@ export default defineUnlistedScript(() => {
   const apiAcceptedVideoIds = new Set<string>();
   const apiRejectedVideoIds = new Set<string>();
   const knownCandidatesByVideoId = new Map<string, VideoCandidate>();
-  let initialDataIndexedForUrl = '';
+  const initialPageUrl = getNormalizedUrl();
+  let initialDataIndexed = false;
+  const seenUnhandledEndpoints = new Set<string>();
   let lastReport: ResponseFilterReport | null = null;
 
   const schemaTracker = {
@@ -135,13 +137,18 @@ export default defineUnlistedScript(() => {
   }
 
   function isDebugEnabled(): boolean {
-    if (pipelineConfig?.settings?.debugLogging) return true;
+    if (window.__feedforgeDebug === false) return false;
     if (window.__feedforgeDebug === true) return true;
     try {
-      return localStorage.getItem('feedforge:debug') === '1';
+      const stored = localStorage.getItem('feedforge:debug');
+      if (stored === '0') return false;
+      if (stored === '1') return true;
     } catch {
-      return false;
+      // ignore storage errors
     }
+    if (pipelineConfig?.settings?.debugLogging === false) return false;
+    // Verbose logging on by default for easier debugging
+    return true;
   }
 
   function debugLog(...args: unknown[]): void {
@@ -155,7 +162,6 @@ export default defineUnlistedScript(() => {
     apiAcceptedVideoIds.clear();
     apiRejectedVideoIds.clear();
     knownCandidatesByVideoId.clear();
-    initialDataIndexedForUrl = '';
     feedUrl = getNormalizedUrl();
     configVersion++;
     debugLog(`Feed state reset (${reason}) -> ${feedUrl}`);
@@ -169,8 +175,9 @@ export default defineUnlistedScript(() => {
   }
 
   function indexInitialDataIfAvailable(): void {
-    const current = getNormalizedUrl();
-    if (initialDataIndexedForUrl === current) return;
+    // window.ytInitialData is only populated on the initial HTML page load;
+    // YouTube does NOT update it on SPA navigations, so skip it after leaving initialPageUrl.
+    if (initialDataIndexed || getNormalizedUrl() !== initialPageUrl) return;
     if (!window.ytInitialData || typeof window.ytInitialData !== 'object') return;
 
     try {
@@ -180,8 +187,8 @@ export default defineUnlistedScript(() => {
           knownCandidatesByVideoId.set(videoId, candidate);
         }
       }
-      initialDataIndexedForUrl = current;
-      debugLog(`Indexed ${indexed.size} candidate(s) from ytInitialData`);
+      initialDataIndexed = true;
+      debugLog(`Indexed ${indexed.size} candidate(s) from initial ytInitialData (${initialPageUrl})`);
     } catch (err) {
       debugLog('Failed to index ytInitialData:', err);
     }
@@ -316,15 +323,26 @@ export default defineUnlistedScript(() => {
     }
 
     if (isDebugEnabled()) {
-      console.log(`[FeedForge:debug] ${endpoint}`, serializeReport(report));
-    } else if (report.rejectedCount > 0 || report.unknownRenderers.length > 0) {
-      console.log(
-        `[FeedForge] ${endpoint}: ${report.discoveredCount} found, ${report.acceptedCount} kept, ` +
-        `${report.rejectedCount} rejected (snoozed:${report.snoozed} capped:${report.capped} velocity:${report.velocity})` +
-        (report.unknownRenderers.length > 0
-          ? ` | unknown: ${[...new Set(report.unknownRenderers.map((u) => u.key))].join(', ')}`
-          : '')
-      );
+      const unknownKeys = [...new Set(report.unknownRenderers.map((u) => u.key))];
+      const header =
+        `[FeedForge] ${endpoint} | found:${report.discoveredCount} kept:${report.acceptedCount} ` +
+        `rejected:${report.rejectedCount} (snoozed:${report.snoozed} capped:${report.capped} velocity:${report.velocity})` +
+        (unknownKeys.length > 0 ? ` | UNKNOWN: ${unknownKeys.join(', ')}` : '');
+
+      if (report.rejections.length > 0 || report.unknownRenderers.length > 0) {
+        console.groupCollapsed(header);
+        console.log('renderers:', report.rendererCounts);
+        if (report.rejections.length > 0) {
+          console.log('rejections:', report.rejections);
+        }
+        if (report.unknownRenderers.length > 0) {
+          console.warn('unknownRenderers:', report.unknownRenderers);
+        }
+        console.log('channelCounts:', Object.fromEntries(channelCapState.counts));
+        console.groupEnd();
+      } else {
+        console.log(header, { renderers: report.rendererCounts });
+      }
     }
 
     if (report.rejectedCount > 0) {
@@ -421,17 +439,36 @@ export default defineUnlistedScript(() => {
             : '';
 
     if (!isTargetApiUrl(url)) {
+      if (url.includes('/youtubei/v1/')) {
+        const ep = extractEndpoint(url);
+        if (!seenUnhandledEndpoints.has(ep)) {
+          seenUnhandledEndpoints.add(ep);
+          debugLog(`Unhandled youtubei endpoint seen (fetch): ${ep}`);
+        }
+      }
       return originalFetch.call(this, input, init);
     }
 
     const response = await originalFetch.call(this, input, init);
 
-    if (!response.ok || !pipelineConfig?.settings?.enabled) {
+    if (!response.ok) {
+      debugLog(`Skipped ${extractEndpoint(url)} (HTTP ${response.status})`);
+      return response;
+    }
+
+    if (!pipelineConfig) {
+      debugLog(`Skipped ${extractEndpoint(url)} (no pipelineConfig yet)`);
+      return response;
+    }
+
+    if (!pipelineConfig.settings?.enabled) {
+      debugLog(`Skipped ${extractEndpoint(url)} (FeedForge disabled)`);
       return response;
     }
 
     const contentType = response.headers.get('content-type') ?? '';
     if (!contentType.includes('json')) {
+      debugLog(`Skipped ${extractEndpoint(url)} (non-JSON content-type: ${contentType || 'none'})`);
       return response;
     }
 
@@ -445,6 +482,7 @@ export default defineUnlistedScript(() => {
         return response;
       }
 
+      debugLog(`Returning filtered response for ${extractEndpoint(url)} (-${report.rejectedCount} items)`);
       return buildFilteredResponse(response, body);
     } catch (error) {
       console.error('[FeedForge] Error filtering fetch response (returning original):', error);
@@ -477,6 +515,13 @@ export default defineUnlistedScript(() => {
     body?: Document | XMLHttpRequestBodyInit | null
   ): void {
     const url = xhrUrls.get(this) ?? '';
+    if (!isTargetApiUrl(url) && url.includes('/youtubei/v1/')) {
+      const ep = extractEndpoint(url);
+      if (!seenUnhandledEndpoints.has(ep)) {
+        seenUnhandledEndpoints.add(ep);
+        debugLog(`Unhandled youtubei endpoint seen (xhr): ${ep}`);
+      }
+    }
     if (isTargetApiUrl(url)) {
       let cachedReady = false;
       let cachedText: string | null = null;
@@ -488,6 +533,7 @@ export default defineUnlistedScript(() => {
       const ensureProcessed = (): void => {
         if (cachedReady || this.readyState !== 4 || !pipelineConfig?.settings?.enabled) return;
         cachedReady = true;
+        debugLog(`XHR intercepted: ${extractEndpoint(url)} (responseType=${this.responseType || 'text'})`);
         try {
           if (this.responseType === '' || this.responseType === 'text') {
             const rawText = textDesc?.get?.call(this) as string;
@@ -819,6 +865,7 @@ export default defineUnlistedScript(() => {
         apiAcceptedVideoIds: apiAcceptedVideoIds.size,
         apiRejectedVideoIds: apiRejectedVideoIds.size,
         knownCandidatesByVideoId: knownCandidatesByVideoId.size,
+        unhandledEndpoints: [...seenUnhandledEndpoints],
         schemaTracker: { ...schemaTracker },
       };
     },
@@ -835,5 +882,8 @@ export default defineUnlistedScript(() => {
   };
 
   ensureDomObserver();
-  console.log('[FeedForge] MAIN world interceptor loaded — fetch & XHR patched');
+  console.log(
+    '[FeedForge] MAIN world interceptor loaded — fetch & XHR patched (debug logging ON)\n' +
+    '  Helpers: window.__feedforge.getState() | getLastReport() | refilterDom() | setDebug(false)'
+  );
 });

@@ -97,8 +97,17 @@ async function pushConfigToMainWorld(): Promise<void> {
       browser.runtime.sendMessage({ type: 'GET_ACTIVE_SNOOZES' }),
     ]);
 
-    const settings = settingsResponse?.data ?? {};
-    const snoozes = snoozesResponse?.data ?? [];
+    const settings = (settingsResponse?.data ?? {}) as Record<string, unknown>;
+    const snoozes = (snoozesResponse?.data ?? []) as unknown[];
+
+    console.log('[FeedForge] Pushing config to MAIN world', {
+      enabled: settings.enabled,
+      snoozes: snoozes.length,
+      channelCapEnabled: settings.channelCapEnabled,
+      maxVideosPerChannel: settings.maxVideosPerChannel,
+      velocityEnabled: settings.velocityEnabled,
+      velocityMode: settings.velocityMode,
+    });
 
     // Detail is JSON-stringified to cross the MAIN/ISOLATED world boundary
     window.dispatchEvent(

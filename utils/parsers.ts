@@ -321,12 +321,16 @@ export function extractChannelName(renderer: {
 }
 
 /**
- * Extract channel ID from a VideoRenderer (or raw renderer record)
+ * Extract channel ID from a VideoRenderer (or raw renderer record).
+ * Falls back to channelThumbnailSupportedRenderers / avatar endpoint for
+ * collaborative videos whose byline text lacks a direct browseEndpoint.
  */
 export function extractChannelId(renderer: {
   longBylineText?: unknown;
   shortBylineText?: unknown;
   ownerText?: unknown;
+  channelThumbnailSupportedRenderers?: unknown;
+  avatar?: unknown;
 }): string {
   for (const field of [renderer.longBylineText, renderer.shortBylineText, renderer.ownerText]) {
     const obj = field && typeof field === 'object' ? (field as Record<string, unknown>) : undefined;
@@ -342,6 +346,50 @@ export function extractChannelId(renderer: {
       return browse.browseId;
     }
   }
+
+  // Fallback: channelThumbnailSupportedRenderers -> channelThumbnailWithLinkRenderer
+  const thumbSupport = renderer.channelThumbnailSupportedRenderers && typeof renderer.channelThumbnailSupportedRenderers === 'object'
+    ? (renderer.channelThumbnailSupportedRenderers as Record<string, unknown>)
+    : undefined;
+  const thumbLink = thumbSupport?.channelThumbnailWithLinkRenderer && typeof thumbSupport.channelThumbnailWithLinkRenderer === 'object'
+    ? (thumbSupport.channelThumbnailWithLinkRenderer as Record<string, unknown>)
+    : undefined;
+  const thumbNav = thumbLink?.navigationEndpoint && typeof thumbLink.navigationEndpoint === 'object'
+    ? (thumbLink.navigationEndpoint as Record<string, unknown>)
+    : undefined;
+  const thumbBrowse = thumbNav?.browseEndpoint && typeof thumbNav.browseEndpoint === 'object'
+    ? (thumbNav.browseEndpoint as Record<string, unknown>)
+    : undefined;
+  if (typeof thumbBrowse?.browseId === 'string' && thumbBrowse.browseId) {
+    return thumbBrowse.browseId;
+  }
+
+  // Fallback: avatar -> decoratedAvatarViewModel -> rendererContext -> commandContext -> onTap -> innertubeCommand
+  const avatar = renderer.avatar && typeof renderer.avatar === 'object'
+    ? (renderer.avatar as Record<string, unknown>)
+    : undefined;
+  const decAvatar = avatar?.decoratedAvatarViewModel && typeof avatar.decoratedAvatarViewModel === 'object'
+    ? (avatar.decoratedAvatarViewModel as Record<string, unknown>)
+    : undefined;
+  const rCtx = decAvatar?.rendererContext && typeof decAvatar.rendererContext === 'object'
+    ? (decAvatar.rendererContext as Record<string, unknown>)
+    : undefined;
+  const cCtx = rCtx?.commandContext && typeof rCtx.commandContext === 'object'
+    ? (rCtx.commandContext as Record<string, unknown>)
+    : undefined;
+  const onTap = cCtx?.onTap && typeof cCtx.onTap === 'object'
+    ? (cCtx.onTap as Record<string, unknown>)
+    : undefined;
+  const cmd = onTap?.innertubeCommand && typeof onTap.innertubeCommand === 'object'
+    ? (onTap.innertubeCommand as Record<string, unknown>)
+    : undefined;
+  const avBrowse = cmd?.browseEndpoint && typeof cmd.browseEndpoint === 'object'
+    ? (cmd.browseEndpoint as Record<string, unknown>)
+    : undefined;
+  if (typeof avBrowse?.browseId === 'string' && avBrowse.browseId) {
+    return avBrowse.browseId;
+  }
+
   return '';
 }
 
