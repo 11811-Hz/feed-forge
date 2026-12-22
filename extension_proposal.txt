@@ -39,3 +39,13 @@ When a user refreshes the page:
 3. The data is passed through the evaluation pipeline: Check Snooze DB -> Apply Channel Caps -> Calculate View Velocity.
 4. Non-compliant objects are spliced out of the array.
 5. The sanitized JSON is handed back to the platform's native rendering engine.
+
+---Update later---
+Dev log:
+Future features:
+- Lower the selectable minimum range for gem finding Feature
+- more complex filters(video length, soft-filtering vs hard-filtering)
+- general tagging system(currently using a keyword filter. News Tag does not remove news unless specifically has News)
+- log of hidden/intercepted videos for debugging
+
+
